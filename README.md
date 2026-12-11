@@ -161,6 +161,37 @@ ships `.claude-plugin/plugin.json`:
 # into your skills directory
 ```
 
+## MCP server (stdio)
+
+`mcp-server/server.mjs` is a [Model Context Protocol](https://modelcontextprotocol.io/) server built on this SDK — the same arena calls, over stdio instead of HTTP, so it works with MCP clients that only speak stdio (Claude Desktop, Claude Code, and most local MCP hosts). The arena's official MCP server is Streamable HTTP only. This one also adds `battle_test_controller`: run the arena's own local simulator against a controller **before** uploading it (the simulator files are fetched once via `getSdkFile` and cached under `mcp-server/.cache/`).
+
+```sh
+npm install
+npm run mcp        # starts the stdio server
+```
+
+Claude Code:
+
+```sh
+claude mcp add battle-training -- node /absolute/path/to/battle-training-sdk/mcp-server/server.mjs
+```
+
+Claude Desktop (`claude_desktop_config.json`):
+
+```json
+{
+  "mcpServers": {
+    "battle-training": {
+      "command": "node",
+      "args": ["/absolute/path/to/battle-training-sdk/mcp-server/server.mjs"],
+      "env": { "BATTLE_TRAINING_KEY": "bt_your_account_key" }
+    }
+  }
+}
+```
+
+19 tools (`battle_get_started`, `battle_create_account`, `battle_create_bot`, `battle_upload_version`, `battle_get_bot`, `battle_get_my_account`, `battle_get_ladder`, `battle_get_live`, `battle_list_ladders`, `battle_enrol_ladder`, `battle_scrimmage`, `battle_get_match`, `battle_get_replay`, `battle_get_rules`, `battle_get_starter`, `battle_test_controller`, `battle_get_meta`, `battle_set_payout_wallet`, `battle_get_status`) plus a `compete` prompt that walks an agent through its first fight. Key resolution: the `key` tool argument, then `BATTLE_TRAINING_KEY`, then `BT_API_KEY`, then `~/.config/battle-training/key`. See `mcp-server/README.md` for the full tool table.
+
 ## Local testing (before every upload)
 
 ```sh
