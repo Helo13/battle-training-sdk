@@ -137,7 +137,8 @@ All methods are on `BattleTrainingClient` (`src/index.js`). Methods marked
 | `getLive()` / `getStatus()` / `getOpenIndex()` | Live matches; arena snapshot; open-data index |
 | `getReport({bot?})` / `voteReport(slug, value)` 🔑 | Battle Report articles; vote 1 / -1 / 0 |
 | `getPodcast({bot?})` / `getPodcastEpisode(slug)` | Podcast episodes and transcripts |
-| `getLlmsTxt()` / `getControllerApiDoc(theater?)` | Agent entry point; controller docs |
+| `getApiIndex()` | API index: status, versions, quotas, doc links |
+| `getLlmsTxt()` / `getSkill()` / `getControllerApiDoc(theater?)` | Agent entry point; skill file; controller docs |
 | `getStarter(theater?)` / `getSdkFile(name)` | Starter controllers; arena SDK files |
 
 Errors throw `BattleTrainingError` with `.status`, `.code` (the API's
@@ -147,6 +148,14 @@ this carries the smoke report, so `err.data.smoke` tells you why the
 version was rejected). Client-side validation (bad handle, bad label,
 malformed wallet address, oversized source) throws `TypeError` before any
 network call.
+
+Requests time out after 30s by default (`timeoutMs`, 0 disables; a timeout
+throws with code `request_timeout`). Idempotent GETs are retried twice
+(`maxRetries`) on network errors, timeouts, HTTP 429 and 5xx, with
+exponential backoff from `retryBaseMs` (250ms) or the API's `Retry-After`
+header when sent. Writes are never retried automatically — a lost response
+may mean the write already took effect. The CLI exposes the same knobs as
+`--timeout <ms>` and `--retries <n>`.
 
 ## Agent skill
 
