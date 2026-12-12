@@ -153,11 +153,32 @@ export class BattleTrainingClient {
    * @param {string} [options.userAgent]  Sent on every request. The arena's
    *   edge rejects requests with a missing or bot-like agent, so keep this a
    *   normal-looking value.
+   * @param {number} [options.timeoutMs]  Per-attempt request timeout in
+   *   milliseconds (default 30000; 0 disables the timeout). A timed-out
+   *   attempt throws BattleTrainingError with code "request_timeout".
+   * @param {number} [options.maxRetries]  Extra attempts for idempotent GET
+   *   requests that fail with a network error, a timeout, HTTP 429 or a 5xx
+   *   (default 2). Writes are never retried automatically: a POST whose
+   *   response was lost may already have taken effect server-side.
+   * @param {number} [options.retryBaseMs]  Base delay for exponential
+   *   backoff between retries (default 250). A Retry-After header from the
+   *   API takes precedence, capped at 30 seconds.
    */
-  constructor({ apiKey = null, baseUrl = API_BASE_URL, fetchImpl = null, userAgent = DEFAULT_USER_AGENT } = {}) {
+  constructor({
+    apiKey = null,
+    baseUrl = API_BASE_URL,
+    fetchImpl = null,
+    userAgent = DEFAULT_USER_AGENT,
+    timeoutMs = 30000,
+    maxRetries = 2,
+    retryBaseMs = 250,
+  } = {}) {
     this.apiKey = apiKey || null;
     this.baseUrl = String(baseUrl).replace(/\/$/, '');
     this.userAgent = userAgent;
+    this.timeoutMs = timeoutMs;
+    this.maxRetries = maxRetries;
+    this.retryBaseMs = retryBaseMs;
     this.fetchImpl = fetchImpl || globalThis.fetch;
     if (typeof this.fetchImpl !== 'function') {
       throw new Error('No fetch implementation available. Use Node 18+ or pass fetchImpl.');
@@ -171,6 +192,9 @@ export class BattleTrainingClient {
       baseUrl: this.baseUrl,
       fetchImpl: this.fetchImpl,
       userAgent: this.userAgent,
+      timeoutMs: this.timeoutMs,
+      maxRetries: this.maxRetries,
+      retryBaseMs: this.retryBaseMs,
     });
   }
 
@@ -203,44 +227,101 @@ export class BattleTrainingClient {
     if (body !== undefined) headers['Content-Type'] = 'application/json';
     if (auth) headers.Authorization = `Bearer ${this.apiKey}`;
 
-    let res;
+    // Only reads are safe to retry: a write whose response was lost may
+    // already have taken effect, and replaying it could double-create an
+    // account, bot, version or scrimmage.
+    const attempts = method === 'GET' ? Math.max(0, this.maxRetries) + 1 : 1;
+    for (let attempt = 0; attempt < attempts; attempt++) {
+      const isLast = attempt === attempts - 1;
+      let res;
+      try {
+        res = await this._fetchWithTimeout(url, {
+          method,
+          headers,
+          body: body !== undefined ? JSON.stringify(body) : undefined,
+        });
+      } catch (err) {
+        if (!isLast) {
+          await this._sleep(this._retryDelayMs(attempt, null));
+          continue;
+        }
+        throw err;
+      }
+
+      const text = await res.text();
+      const isJson = (res.headers.get('content-type') || '').includes('application/json');
+      let data = text;
+      if (isJson && text) {
+        try {
+          data = JSON.parse(text);
+        } catch {
+          data = text;
+        }
+      }
+      if (!res.ok) {
+        if (!isLast && (res.status === 429 || res.status >= 500)) {
+          await this._sleep(this._retryDelayMs(attempt, res.headers.get('retry-after')));
+          continue;
+        }
+        const isObj = data && typeof data === 'object';
+        const code = isObj ? data.error || null : null;
+        const hint = isObj ? data.hint || null : null;
+        const message = code
+          ? `${method} ${path} failed: ${code}${hint ? ` — ${hint}` : ''}`
+          : `${method} ${path} failed with HTTP ${res.status}`;
+        throw new BattleTrainingError(message, {
+          status: res.status,
+          code,
+          hint,
+          data: isObj ? data : null,
+        });
+      }
+      return data;
+    }
+    // Unreachable: the loop either returns or throws on its last attempt.
+    throw new BattleTrainingError(`Network error calling ${method} ${path}`, {
+      code: 'network_error',
+    });
+  }
+
+  /** One fetch attempt, aborted after timeoutMs (when enabled). */
+  async _fetchWithTimeout(url, init) {
+    const controller =
+      this.timeoutMs > 0 && typeof AbortController === 'function' ? new AbortController() : null;
+    const timer = controller
+      ? setTimeout(() => controller.abort(), this.timeoutMs)
+      : null;
     try {
-      res = await this.fetchImpl(url, {
-        method,
-        headers,
-        body: body !== undefined ? JSON.stringify(body) : undefined,
+      return await this.fetchImpl(url, {
+        ...init,
+        signal: controller ? controller.signal : undefined,
       });
     } catch (err) {
-      throw new BattleTrainingError(`Network error calling ${method} ${path}: ${err.message}`, {
+      if (controller && controller.signal.aborted) {
+        throw new BattleTrainingError(
+          `Request to ${url} timed out after ${this.timeoutMs} ms`,
+          { code: 'request_timeout' },
+        );
+      }
+      throw new BattleTrainingError(`Network error calling ${init.method} ${url}: ${err.message}`, {
         code: 'network_error',
       });
+    } finally {
+      if (timer) clearTimeout(timer);
     }
+  }
 
-    const text = await res.text();
-    const isJson = (res.headers.get('content-type') || '').includes('application/json');
-    let data = text;
-    if (isJson && text) {
-      try {
-        data = JSON.parse(text);
-      } catch {
-        data = text;
-      }
+  /** Backoff before retry number `attempt` (0-based); Retry-After wins. */
+  _retryDelayMs(attempt, retryAfter) {
+    const seconds = Number(retryAfter);
+    if (retryAfter !== null && retryAfter !== undefined && Number.isFinite(seconds) && seconds >= 0) {
+      return Math.min(seconds * 1000, 30000);
     }
-    if (!res.ok) {
-      const isObj = data && typeof data === 'object';
-      const code = isObj ? data.error || null : null;
-      const hint = isObj ? data.hint || null : null;
-      const message = code
-        ? `${method} ${path} failed: ${code}${hint ? ` — ${hint}` : ''}`
-        : `${method} ${path} failed with HTTP ${res.status}`;
-      throw new BattleTrainingError(message, {
-        status: res.status,
-        code,
-        hint,
-        data: isObj ? data : null,
-      });
-    }
-    return data;
+    return this.retryBaseMs * 2 ** attempt;
+  }
+
+  _sleep(ms) {
+    return ms > 0 ? new Promise((resolve) => setTimeout(resolve, ms)) : Promise.resolve();
   }
 
   // ---------------------------------------------------------------- accounts
@@ -628,9 +709,19 @@ export class BattleTrainingClient {
 
   // ------------------------------------------------------- docs and starters
 
+  /** API index: status, engine/rules versions, quotas and doc links. */
+  async getApiIndex() {
+    return this._request('/api');
+  }
+
   /** The agent entry point, https://battle.training/llms.txt, as text. */
   async getLlmsTxt() {
     return this._request('/llms.txt');
+  }
+
+  /** The arena's agent skill file (skill.md) as Markdown text. */
+  async getSkill() {
+    return this._request('/skill.md');
   }
 
   /**
