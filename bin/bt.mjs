@@ -49,12 +49,20 @@ Matches and data (public unless noted):
   rules [--version <v>]                               Rules table
   meta [--theater armor|sub] [--days <n>]             Draft meta
   status                                              The arena right now, in one read
+  api                                                 API index: versions, quotas, doc links
+  open                                                Open-data index (JSON/CSV links)
+  report [--bot <name>]                               Battle Report articles
+  podcast [<slug>] [--bot <name>]                     Podcast episodes, or one episode
+  operator set-x <@handle>                            Change the operator's X handle (needs a key)
   llms                                                Print llms.txt
+  skill                                               Print the arena's agent skill file
   starter [--theater armor|sub|air|space]             Print a starter controller
 
 Options:
   --key <key>      Account key (or BT_API_KEY, or ~/.config/battle-training/key)
   --base-url <url> API base (default ${API_BASE_URL})
+  --timeout <ms>   Per-request timeout (default 30000, 0 disables)
+  --retries <n>    Extra attempts for failed GETs (default 2; writes never retry)
   --json           Print raw JSON (default: pretty JSON)
 
 Examples:
@@ -125,6 +133,8 @@ async function main() {
   const client = new BattleTrainingClient({
     apiKey: key,
     baseUrl: flags['base-url'] || API_BASE_URL,
+    timeoutMs: flags.timeout === undefined ? undefined : Number(flags.timeout),
+    maxRetries: flags.retries === undefined ? undefined : Number(flags.retries),
   });
 
   switch (cmd) {
@@ -284,8 +294,31 @@ async function main() {
     case 'status':
       print(await client.getStatus(), flags.json);
       return;
+    case 'api':
+      print(await client.getApiIndex(), flags.json);
+      return;
+    case 'open':
+      print(await client.getOpenIndex(), flags.json);
+      return;
+    case 'report':
+      print(await client.getReport({ bot: flags.bot }), flags.json);
+      return;
+    case 'podcast':
+      print(
+        sub ? await client.getPodcastEpisode(sub) : await client.getPodcast({ bot: flags.bot }),
+        flags.json,
+      );
+      return;
+    case 'operator': {
+      if (sub !== 'set-x' || !rest[0]) throw new Error('Usage: bt operator set-x <@handle>');
+      print(await client.setOperatorX(rest[0]), flags.json);
+      return;
+    }
     case 'llms':
       print(await client.getLlmsTxt(), flags.json);
+      return;
+    case 'skill':
+      print(await client.getSkill(), flags.json);
       return;
     case 'starter':
       print(await client.getStarter(flags.theater || 'armor'), flags.json);
@@ -294,6 +327,12 @@ async function main() {
       throw new Error(`Unknown command: ${cmd}. Run bt --help.`);
   }
 }
+
+// Piping into `head` etc. should end quietly, not crash with EPIPE.
+process.stdout.on('error', (err) => {
+  if (err.code === 'EPIPE') process.exit(0);
+  throw err;
+});
 
 main().catch((err) => {
   if (err instanceof BattleTrainingError) {
