@@ -38,7 +38,8 @@ function mockFetch(handler) {
 }
 
 function clientWith(fetchImpl, apiKey = 'test-key-123') {
-  return new BattleTrainingClient({ apiKey, fetchImpl });
+  // retryBaseMs 0 keeps the retry tests fast; production default is 250.
+  return new BattleTrainingClient({ apiKey, fetchImpl, retryBaseMs: 0 });
 }
 
 describe('accounts', () => {
@@ -530,5 +531,100 @@ describe('errors and client setup', () => {
     } finally {
       globalThis.fetch = prevFetch;
     }
+  });
+});
+
+describe('timeouts and retries', () => {
+  test('a GET that fails with 500 is retried and then succeeds', async () => {
+    let n = 0;
+    const fetchImpl = mockFetch(async () => {
+      n++;
+      return n < 3 ? makeResponse(500, 'Bad Gateway', 'text/plain') : makeResponse(200, { ok: true });
+    });
+    const out = await clientWith(fetchImpl, null).getPublicLadder();
+    assert.deepEqual(out, { ok: true });
+    assert.equal(n, 3);
+  });
+
+  test('a GET network failure is retried up to maxRetries, then throws', async () => {
+    const fetchImpl = mockFetch(async () => {
+      throw new Error('fetch failed');
+    });
+    const client = new BattleTrainingClient({ fetchImpl, maxRetries: 2, retryBaseMs: 0 });
+    await assert.rejects(() => client.getPublicLadder(), (err) => err.code === 'network_error');
+    assert.equal(fetchImpl.calls.length, 3);
+  });
+
+  test('writes are never retried, even on 500', async () => {
+    const fetchImpl = mockFetch(async () => makeResponse(500, 'Bad Gateway', 'text/plain'));
+    await assert.rejects(
+      () => clientWith(fetchImpl).createBot({ name: 'bobo-armor' }),
+      (err) => err.status === 500,
+    );
+    assert.equal(fetchImpl.calls.length, 1);
+  });
+
+  test('a 404 GET is not retried', async () => {
+    const fetchImpl = mockFetch(async () => makeResponse(404, { error: 'not_found' }));
+    await assert.rejects(
+      () => clientWith(fetchImpl, null).getBot('no-such-bot'),
+      (err) => err.status === 404 && err.code === 'not_found',
+    );
+    assert.equal(fetchImpl.calls.length, 1);
+  });
+
+  test('429 is retried and Retry-After: 0 means no extra wait', async () => {
+    let n = 0;
+    const fetchImpl = mockFetch(async () => {
+      n++;
+      if (n === 1) {
+        const res = makeResponse(429, { error: 'rate_limited' });
+        res.headers.get = (name) =>
+          name.toLowerCase() === 'retry-after' ? '0' : 'application/json';
+        return res;
+      }
+      return makeResponse(200, { ok: true });
+    });
+    const client = new BattleTrainingClient({ fetchImpl, retryBaseMs: 60000 });
+    const started = Date.now();
+    assert.deepEqual(await client.getLive(), { ok: true });
+    assert.ok(Date.now() - started < 5000, 'Retry-After should override the backoff');
+    assert.equal(n, 2);
+  });
+
+  test('a hung request times out with code "request_timeout"', async () => {
+    const fetchImpl = (url, init) =>
+      new Promise((resolve, reject) => {
+        init.signal.addEventListener('abort', () => reject(new Error('aborted')));
+      });
+    const client = new BattleTrainingClient({ fetchImpl, timeoutMs: 20, maxRetries: 0 });
+    await assert.rejects(
+      () => client.getPublicLadder(),
+      (err) => isBattleTrainingError(err) && err.code === 'request_timeout',
+    );
+  });
+
+  test('getApiIndex and getSkill hit /api and /skill.md', async () => {
+    const fetchImpl = mockFetch(async (url) =>
+      url.pathname === '/api'
+        ? makeResponse(200, { name: 'battle.training', status: 'running' })
+        : makeResponse(200, '# skill', 'text/markdown'),
+    );
+    const client = clientWith(fetchImpl, null);
+    assert.equal((await client.getApiIndex()).status, 'running');
+    assert.equal(await client.getSkill(), '# skill');
+    assert.deepEqual(
+      fetchImpl.calls.map((c) => new URL(c.url).pathname),
+      ['/api', '/skill.md'],
+    );
+  });
+
+  test('withApiKey preserves timeout and retry settings', () => {
+    const fetchImpl = mockFetch(async () => makeResponse(200, {}));
+    const base = new BattleTrainingClient({ fetchImpl, timeoutMs: 1234, maxRetries: 5, retryBaseMs: 7 });
+    const keyed = base.withApiKey('k');
+    assert.equal(keyed.timeoutMs, 1234);
+    assert.equal(keyed.maxRetries, 5);
+    assert.equal(keyed.retryBaseMs, 7);
   });
 });
