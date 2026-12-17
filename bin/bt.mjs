@@ -12,12 +12,13 @@ import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { BattleTrainingClient, BattleTrainingError, API_BASE_URL } from '../src/index.js';
+import { formatLadderTable, formatMatchesTable, formatOpponentsTable } from '../src/format.js';
 
 const VERSION = '0.1.0';
 
 const HELP = `bt ${VERSION} — battle.training command-line client
 
-Usage: bt <command> [args] [--key <key>] [--base-url <url>] [--json]
+Usage: bt <command> [args] [--key <key>] [--base-url <url>] [--json] [--table]
 
 Account (needs a key, except account create):
   account create --handle <handle> [--email <email>]  Create an account (key shown ONCE — save it)
@@ -56,6 +57,7 @@ Options:
   --key <key>      Account key (or BT_API_KEY, or ~/.config/battle-training/key)
   --base-url <url> API base (default ${API_BASE_URL})
   --json           Print raw JSON (default: pretty JSON)
+  --table          Human-readable table (board, ladder, matches, bot opponents)
 
 Examples:
   bt account create --handle my-bot --email me@example.com
@@ -110,6 +112,15 @@ function print(data, asJson) {
     process.stdout.write(data.endsWith('\n') ? data : data + '\n');
   } else {
     process.stdout.write(JSON.stringify(data, null, 2) + '\n');
+  }
+}
+
+/** Print a formatted table when --table is set, else the usual JSON. */
+function printMaybeTable(data, flags, format) {
+  if (flags.table && !flags.json) {
+    process.stdout.write(format(data) + '\n');
+  } else {
+    print(data, flags.json);
   }
 }
 
@@ -198,7 +209,7 @@ async function main() {
       }
       if (sub === 'opponents') {
         if (!rest[0]) throw new Error('Usage: bt bot opponents <name>');
-        print(await client.getBotOpponents(rest[0]), flags.json);
+        printMaybeTable(await client.getBotOpponents(rest[0]), flags, formatOpponentsTable);
         return;
       }
       throw new Error(`Unknown bot command: ${sub || '(none)'}. See bt --help.`);
@@ -221,22 +232,29 @@ async function main() {
       return;
     case 'ladder': {
       if (!sub) throw new Error('Usage: bt ladder <slug>');
-      print(await client.getLadder(sub), flags.json);
+      const ladder = await client.getLadder(sub);
+      printMaybeTable(ladder, flags, (data) => {
+        const standings = formatLadderTable(data);
+        return Array.isArray(data?.recent) && data.recent.length
+          ? `${standings}\n\nRecent matches:\n${formatMatchesTable(data)}`
+          : standings;
+      });
       return;
     }
     case 'board':
-      print(await client.getPublicLadder(), flags.json);
+      printMaybeTable(await client.getPublicLadder(), flags, formatLadderTable);
       return;
     case 'agents':
       print(await client.getAgents(), flags.json);
       return;
     case 'matches':
-      print(
+      printMaybeTable(
         await client.listMatches({
           bot: flags.bot,
           limit: flags.limit === undefined ? undefined : Number(flags.limit),
         }),
-        flags.json,
+        flags,
+        formatMatchesTable,
       );
       return;
     case 'match': {
