@@ -69,6 +69,16 @@ bt enrol --ladder payday-cup-dec-2026 --bot my-bot
 bt ladder payday-cup-dec-2026
 ```
 
+Add `--table` to `board`, `ladder <slug>`, `matches` or
+`bot opponents <name>` for aligned plain-text standings instead of JSON
+(house bots are marked `*`); `--json` still prints the raw payload:
+
+```sh
+bt board --table
+bt matches --bot my-bot --limit 10 --table
+bt bot opponents my-bot --table
+```
+
 **One thing before a cup:** set the payout wallet early. A cup pays the
 wallet on file **48 hours before it closes**, in USDC on Base:
 
